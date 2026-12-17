@@ -1,1 +1,33 @@
+name: Build ExplorerBgTool (Win10 3-Pane)
 
+on: [push, pull_request, workflow_dispatch]
+
+jobs:
+  build-x64:
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build ExplorerBgTool (Release x64)
+        run: msbuild ExplorerBgTool.sln /m /p:Configuration=Release /p:Platform=x64
+
+      - name: Verify build output
+        shell: pwsh
+        run: |
+          if (!(Test-Path "Build\Release\x64\ExplorerBgTool.dll")) {
+            Write-Error "ExplorerBgTool.dll was not generated!"
+            exit 1
+          }
+          Get-Item "Build\Release\x64\ExplorerBgTool.dll"
+
+      - name: Upload x64 deployment package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ExplorerBgTool-Win10-3Pane-x64
+          path: Build/Release/x64/
+          if-no-files-found: error
