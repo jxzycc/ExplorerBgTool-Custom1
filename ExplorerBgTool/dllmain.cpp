@@ -1,7 +1,7 @@
 /*
-* 文件资源管理器背景工具扩展 (Win10 中+右两栏无缝大图 & 预缩放缓存稳定极速版)
+* 文件资源管理器背景工具扩展 (Win10 中+右两栏无缝大图 & 纯 GDI 预缩放缓存稳定版)
 * 
-* Author: Maple (Modified for Middle+Right Seamless Background, Hot-Reload & Fast Cache)
+* Author: Maple (Modified for Middle+Right Seamless Background, Hot-Reload & Safe GDI Cache)
 * date: 2021-7-13 Create
 * Copyright winmoes.com
 */
@@ -33,6 +33,14 @@
 
 using namespace Gdiplus;
 
+// 保护被 Hook 的 Win32 API 的 GetLastError() 不被扩展逻辑污染
+struct LastErrorGuard
+{
+    DWORD err;
+    LastErrorGuard() : err(GetLastError()) {}
+    ~LastErrorGuard() { SetLastError(err); }
+};
+
 //全局变量
 #pragma region GlobalVariable
 
@@ -41,18 +49,26 @@ bool m_isInitHook = false;          //Hook初始化标志 Hook init flag
 
 ULONG_PTR m_gdiplusToken = 0;       //GDI初始化标志 GDI Init flag
 
-// 预缩放后的画布缓存 (1:1 AlphaBlend，避免每次重绘让 CPU 现场拉伸大图)
+// 纯 Win32 GDI 预缩放缓存 (不使用 Gdiplus::Graphics，彻底避免绘制期崩溃)
 struct ScaledCache
 {
     std::shared_ptr<BitmapGDI> srcRef;
     int posMode = -1;
     SIZE canvasSize{ 0, 0 };
+    SIZE dstSize{ 0, 0 };
+    POINT rootPos{ 0, 0 };
     HDC pMem = nullptr;
     HBITMAP pBmp = nullptr;
+    HGDIOBJ oldObj = nullptr;
 
     ~ScaledCache()
     {
-        if (pMem) DeleteDC(pMem);
+        if (pMem)
+        {
+            if (oldObj) SelectObject(pMem, oldObj);
+            if (_DeleteDC_) _DeleteDC_(pMem);
+            else DeleteDC(pMem);
+        }
         if (pBmp) DeleteObject(pBmp);
     }
 };
@@ -81,6 +97,8 @@ std::unordered_map<DWORD, ThreadWindowGroup> m_threadGroups;
 std::unordered_map<HWND, DWORD> m_hwndToThread;
 std::unordered_map<HDC, HWND> m_hdcToHwnd;
 std::unordered_map<HPAINTBUFFER, HDC> m_paintBufToHdc;
+
+std::mutex m_srcDcMutex;            //串行化读取源位图 HDC，避免多窗口并发 GDI 竞态
 
 struct imgInfo
 {
@@ -144,15 +162,51 @@ static bool FileTimeEqual(const FILETIME& a, const FILETIME& b)
     return a.dwLowDateTime == b.dwLowDateTime && a.dwHighDateTime == b.dwHighDateTime;
 }
 
+static void CalcScaledLayout(SIZE srcSize, SIZE canvasSize, int posMode, POINT& outRootPos, SIZE& outDstSize)
+{
+    outRootPos = { 0, 0 };
+    outDstSize = canvasSize;
+
+    if (posMode == 6)
+    {
+        static auto calcAspectRatio = [](int fromWidth, int fromHeight, int toWidthOrHeight, bool isWidth)
+        {
+            if (isWidth)
+                return (int)std::round(((float)fromHeight * ((float)toWidthOrHeight / (float)fromWidth)));
+            return (int)std::round(((float)fromWidth * ((float)toWidthOrHeight / (float)fromHeight)));
+        };
+
+        int newWidth = calcAspectRatio(srcSize.cx, srcSize.cy, canvasSize.cy, false);
+        int newHeight = canvasSize.cy;
+        outRootPos.x = newWidth - canvasSize.cx;
+        outRootPos.x /= 2;
+        if (outRootPos.x != 0) outRootPos.x = -outRootPos.x;
+        outRootPos.y = 0;
+
+        if (newWidth < canvasSize.cx)
+        {
+            newWidth = canvasSize.cx;
+            newHeight = calcAspectRatio(srcSize.cx, srcSize.cy, canvasSize.cx, true);
+            outRootPos.x = 0;
+            outRootPos.y = newHeight - canvasSize.cy;
+            outRootPos.y /= 2;
+            if (outRootPos.y != 0) outRootPos.y = -outRootPos.y;
+        }
+        outDstSize = { newWidth, newHeight };
+    }
+}
+
 static std::shared_ptr<ScaledCache> GetOrBuildScaledCache(
     DWORD tid,
     const std::shared_ptr<BitmapGDI>& pBgBmp,
     int posMode,
-    SIZE canvasSize)
+    SIZE canvasSize,
+    POINT rootPos,
+    SIZE dstSize)
 {
     if (!pBgBmp || !pBgBmp->pBmp || !pBgBmp->pMem)
         return nullptr;
-    if (canvasSize.cx <= 0 || canvasSize.cy <= 0 || canvasSize.cx > 16384 || canvasSize.cy > 16384)
+    if (dstSize.cx <= 0 || dstSize.cy <= 0 || dstSize.cx > 8192 || dstSize.cy > 8192)
         return nullptr;
 
     {
@@ -165,6 +219,8 @@ static std::shared_ptr<ScaledCache> GetOrBuildScaledCache(
                 c->posMode == posMode &&
                 c->canvasSize.cx == canvasSize.cx &&
                 c->canvasSize.cy == canvasSize.cy &&
+                c->dstSize.cx == dstSize.cx &&
+                c->dstSize.cy == dstSize.cy &&
                 c->pMem && c->pBmp)
             {
                 return c;
@@ -172,48 +228,10 @@ static std::shared_ptr<ScaledCache> GetOrBuildScaledCache(
         }
     }
 
-    // 直接从已解码的独立 DIBSection 获取只读像素指针，完全不依赖 IStream
-    DIBSECTION ds{};
-    if (GetObjectW(pBgBmp->pBmp, sizeof(ds), &ds) != sizeof(ds) ||
-        !ds.dsBm.bmBits || ds.dsBm.bmWidth <= 0 || ds.dsBm.bmHeight <= 0 || ds.dsBm.bmWidthBytes <= 0)
-    {
-        return nullptr;
-    }
-
-    POINT rootPos = { 0, 0 };
-    SIZE dstSize = canvasSize;
-    if (posMode == 6)
-    {
-        static auto calcAspectRatio = [](int fromWidth, int fromHeight, int toWidthOrHeight, bool isWidth)
-        {
-            if (isWidth)
-                return (int)std::round(((float)fromHeight * ((float)toWidthOrHeight / (float)fromWidth)));
-            return (int)std::round(((float)fromWidth * ((float)toWidthOrHeight / (float)fromHeight)));
-        };
-
-        int newWidth = calcAspectRatio(pBgBmp->Size.cx, pBgBmp->Size.cy, canvasSize.cy, false);
-        int newHeight = canvasSize.cy;
-        rootPos.x = newWidth - canvasSize.cx;
-        rootPos.x /= 2;
-        if (rootPos.x != 0) rootPos.x = -rootPos.x;
-        rootPos.y = 0;
-
-        if (newWidth < canvasSize.cx)
-        {
-            newWidth = canvasSize.cx;
-            newHeight = calcAspectRatio(pBgBmp->Size.cx, pBgBmp->Size.cy, canvasSize.cx, true);
-            rootPos.x = 0;
-            rootPos.y = newHeight - canvasSize.cy;
-            rootPos.y /= 2;
-            if (rootPos.y != 0) rootPos.y = -rootPos.y;
-        }
-        dstSize = { newWidth, newHeight };
-    }
-
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = canvasSize.cx;
-    bmi.bmiHeader.biHeight = -canvasSize.cy; // top-down，与 Gdiplus 像素行顺序一致
+    bmi.bmiHeader.biWidth = dstSize.cx;
+    bmi.bmiHeader.biHeight = -dstSize.cy; // top-down
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
@@ -226,54 +244,43 @@ static std::shared_ptr<ScaledCache> GetOrBuildScaledCache(
         return nullptr;
     }
 
-    memset(bits, 0, (size_t)canvasSize.cx * (size_t)canvasSize.cy * 4);
+    memset(bits, 0, (size_t)dstSize.cx * (size_t)dstSize.cy * 4);
 
-    bool ok = false;
-    {
-        Gdiplus::Bitmap srcWrap(
-            ds.dsBm.bmWidth,
-            ds.dsBm.bmHeight,
-            ds.dsBm.bmWidthBytes,
-            PixelFormat32bppPARGB,
-            (BYTE*)ds.dsBm.bmBits);
-        Gdiplus::Bitmap dstWrap(
-            canvasSize.cx,
-            canvasSize.cy,
-            canvasSize.cx * 4,
-            PixelFormat32bppPARGB,
-            (BYTE*)bits);
-
-        if (srcWrap.GetLastStatus() == Gdiplus::Ok && dstWrap.GetLastStatus() == Gdiplus::Ok)
-        {
-            Gdiplus::Graphics g(&dstWrap);
-            g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
-            g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
-            g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
-            ok = (g.DrawImage(&srcWrap, (INT)rootPos.x, (INT)rootPos.y, (INT)dstSize.cx, (INT)dstSize.cy) == Gdiplus::Ok);
-            g.Flush(Gdiplus::FlushIntentionSync);
-        }
-    }
-
-    if (!ok)
-    {
-        DeleteObject(hBmp);
-        return nullptr;
-    }
-
-    HDC pMem = CreateCompatibleDC(nullptr);
+    HDC pMem = _CreateCompatibleDC_ ? _CreateCompatibleDC_(nullptr) : CreateCompatibleDC(nullptr);
     if (!pMem)
     {
         DeleteObject(hBmp);
         return nullptr;
     }
-    SelectObject(pMem, hBmp);
+    HGDIOBJ oldObj = SelectObject(pMem, hBmp);
+
+    // 严格从 (0,0) 缩放到 (dstSize.cx, dstSize.cy)，全程纯 Win32 AlphaBlend，零负坐标、零 Gdiplus 风险
+    BOOL ok = FALSE;
+    {
+        std::lock_guard<std::mutex> srcLock(m_srcDcMutex);
+        BLENDFUNCTION bfFull = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        ok = AlphaBlend(pMem, 0, 0, dstSize.cx, dstSize.cy,
+                        pBgBmp->pMem, 0, 0, pBgBmp->Size.cx, pBgBmp->Size.cy, bfFull);
+    }
+
+    if (!ok)
+    {
+        SelectObject(pMem, oldObj);
+        if (_DeleteDC_) _DeleteDC_(pMem);
+        else DeleteDC(pMem);
+        DeleteObject(hBmp);
+        return nullptr;
+    }
 
     auto newCache = std::make_shared<ScaledCache>();
     newCache->srcRef = pBgBmp;
     newCache->posMode = posMode;
     newCache->canvasSize = canvasSize;
+    newCache->dstSize = dstSize;
+    newCache->rootPos = rootPos;
     newCache->pMem = pMem;
     newCache->pBmp = hBmp;
+    newCache->oldObj = oldObj;
 
     {
         std::lock_guard<std::mutex> lock(m_duiMutex);
@@ -606,6 +613,10 @@ static bool IdentifyExplorerPane(HWND hWnd, HWND hWndParent, const std::wstring&
 
 static void DrawPaneBackground(HDC hDC, const RECT* lprc)
 {
+    // 随时按住物理 ESC 键可立即暂停绘制
+    if (GetAsyncKeyState(VK_ESCAPE) & 0x8000)
+        return;
+
     if (!hDC || !lprc)
         return;
     if (lprc->right <= lprc->left || lprc->bottom <= lprc->top)
@@ -744,57 +755,86 @@ static void DrawPaneBackground(HDC hDC, const RECT* lprc)
     if (clipLeft >= lprc->right)
         return;
 
-    HDC srcDC = pBgBmp->pMem;
-    LONG imgLeft = minLocalX;
-    LONG imgTop = -offset.y;
+    BLENDFUNCTION bf = { AC_SRC_OVER, 0, imgAlpha, AC_SRC_ALPHA };
+
+    if (imgPosMode == 5 || imgPosMode == 6)
+    {
+        POINT rootPos = { 0, 0 };
+        SIZE dstSize = canvasSize;
+        CalcScaledLayout(pBgBmp->Size, canvasSize, imgPosMode, rootPos, dstSize);
+
+        std::shared_ptr<ScaledCache> cached = GetOrBuildScaledCache(tid, pBgBmp, imgPosMode, canvasSize, rootPos, dstSize);
+        if (cached && cached->pMem)
+        {
+            LONG imgLeft = canvasX + cached->rootPos.x - offset.x;
+            LONG imgTop = cached->rootPos.y - offset.y;
+            LONG imgW = cached->dstSize.cx;
+            LONG imgH = cached->dstSize.cy;
+
+            LONG drawLeft = (clipLeft > imgLeft) ? clipLeft : imgLeft;
+            LONG drawTop = (lprc->top > imgTop) ? lprc->top : imgTop;
+            LONG imgRight = imgLeft + imgW;
+            LONG imgBottom = imgTop + imgH;
+            LONG drawRight = (lprc->right < imgRight) ? lprc->right : imgRight;
+            LONG drawBottom = (lprc->bottom < imgBottom) ? lprc->bottom : imgBottom;
+
+            if (drawLeft >= drawRight || drawTop >= drawBottom)
+                return;
+
+            LONG drawW = drawRight - drawLeft;
+            LONG drawH = drawBottom - drawTop;
+            LONG srcX = drawLeft - imgLeft;
+            LONG srcY = drawTop - imgTop;
+
+            AlphaBlend(hDC, drawLeft, drawTop, drawW, drawH, cached->pMem, srcX, srcY, drawW, drawH, bf);
+            return;
+        }
+
+        // 若缓存构建失败则安全回退到直接缩放绘制
+        POINT pos = { canvasX + rootPos.x - offset.x, rootPos.y - offset.y };
+        SaveDC(hDC);
+        IntersectClipRect(hDC, clipLeft, lprc->top, lprc->right, lprc->bottom);
+        {
+            std::lock_guard<std::mutex> srcLock(m_srcDcMutex);
+            AlphaBlend(hDC, pos.x, pos.y, dstSize.cx, dstSize.cy, pBgBmp->pMem, 0, 0, pBgBmp->Size.cx, pBgBmp->Size.cy, bf);
+        }
+        RestoreDC(hDC, -1);
+        return;
+    }
+
+    POINT rootPos = { 0, 0 };
+    switch (imgPosMode)
+    {
+    case 0://左上
+        rootPos = { 0, 0 };
+        break;
+    case 1://右上
+        rootPos.x = canvasSize.cx - pBgBmp->Size.cx;
+        rootPos.y = 0;
+        break;
+    case 2://左下
+        rootPos.x = 0;
+        rootPos.y = canvasSize.cy - pBgBmp->Size.cy;
+        break;
+    case 3://右下
+        rootPos.x = canvasSize.cx - pBgBmp->Size.cx;
+        rootPos.y = canvasSize.cy - pBgBmp->Size.cy;
+        break;
+    case 4://居中
+        rootPos.x = (canvasSize.cx - pBgBmp->Size.cx) >> 1;
+        rootPos.y = (canvasSize.cy - pBgBmp->Size.cy) >> 1;
+        break;
+    default:
+        rootPos.x = canvasSize.cx - pBgBmp->Size.cx;
+        rootPos.y = canvasSize.cy - pBgBmp->Size.cy;
+        break;
+    }
+
+    LONG imgLeft = canvasX + rootPos.x - offset.x;
+    LONG imgTop = rootPos.y - offset.y;
     LONG imgW = pBgBmp->Size.cx;
     LONG imgH = pBgBmp->Size.cy;
 
-    std::shared_ptr<ScaledCache> cached;
-    if (imgPosMode == 5 || imgPosMode == 6)
-    {
-        // 使用预缩放缓存图：全程 1:1 脏矩形极速贴图，CPU 零重复缩放
-        cached = GetOrBuildScaledCache(tid, pBgBmp, imgPosMode, canvasSize);
-        if (!cached || !cached->pMem)
-            return;
-        srcDC = cached->pMem;
-        imgW = cached->canvasSize.cx;
-        imgH = cached->canvasSize.cy;
-    }
-    else
-    {
-        POINT rootPos = { 0, 0 };
-        switch (imgPosMode)
-        {
-        case 0://左上
-            rootPos = { 0, 0 };
-            break;
-        case 1://右上
-            rootPos.x = canvasSize.cx - pBgBmp->Size.cx;
-            rootPos.y = 0;
-            break;
-        case 2://左下
-            rootPos.x = 0;
-            rootPos.y = canvasSize.cy - pBgBmp->Size.cy;
-            break;
-        case 3://右下
-            rootPos.x = canvasSize.cx - pBgBmp->Size.cx;
-            rootPos.y = canvasSize.cy - pBgBmp->Size.cy;
-            break;
-        case 4://居中
-            rootPos.x = (canvasSize.cx - pBgBmp->Size.cx) >> 1;
-            rootPos.y = (canvasSize.cy - pBgBmp->Size.cy) >> 1;
-            break;
-        default:
-            rootPos.x = canvasSize.cx - pBgBmp->Size.cx;
-            rootPos.y = canvasSize.cy - pBgBmp->Size.cy;
-            break;
-        }
-        imgLeft = canvasX + rootPos.x - offset.x;
-        imgTop = rootPos.y - offset.y;
-    }
-
-    // 精确求“当前脏矩形”与“图片显示区域”的交集，只混合真正可见的像素
     LONG drawLeft = (clipLeft > imgLeft) ? clipLeft : imgLeft;
     LONG drawTop = (lprc->top > imgTop) ? lprc->top : imgTop;
     LONG imgRight = imgLeft + imgW;
@@ -810,8 +850,8 @@ static void DrawPaneBackground(HDC hDC, const RECT* lprc)
     LONG srcX = drawLeft - imgLeft;
     LONG srcY = drawTop - imgTop;
 
-    BLENDFUNCTION bf = { AC_SRC_OVER, 0, imgAlpha, AC_SRC_ALPHA };
-    AlphaBlend(hDC, drawLeft, drawTop, drawW, drawH, srcDC, srcX, srcY, drawW, drawH, bf);
+    std::lock_guard<std::mutex> srcLock(m_srcDcMutex);
+    AlphaBlend(hDC, drawLeft, drawTop, drawW, drawH, pBgBmp->pMem, srcX, srcY, drawW, drawH, bf);
 }
 
 /*
@@ -820,8 +860,8 @@ static void DrawPaneBackground(HDC hDC, const RECT* lprc)
 */
 void OnWindowLoad()
 {
-    //如果按住ESC键则不加载扩展
-    if (GetKeyState(VK_ESCAPE) < 0)
+    //如果按住物理 ESC 键则跳过初始化
+    if (GetAsyncKeyState(VK_ESCAPE) & 0x8000)
         return;
 
     if (!m_isInitHook)
@@ -978,6 +1018,7 @@ HWND MyCreateWindowExW(
 {
     HWND hWnd = _CreateWindowExW_(dwExStyle, lpClassName, lpWindowName, dwStyle,
         X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
+    LastErrorGuard guard;
 
     if (hWnd && hWndParent)
     {
@@ -1054,6 +1095,8 @@ BOOL MyDestroyWindow(HWND hWnd)
 HDC MyBeginPaint(HWND hWnd, LPPAINTSTRUCT lpPaint)
 {
     HDC hDC = _BeginPaint_(hWnd, lpPaint);
+    LastErrorGuard guard;
+
     if (hDC && hWnd)
     {
         std::lock_guard<std::mutex> lock(m_duiMutex);
@@ -1078,6 +1121,8 @@ BOOL MyEndPaint(HWND hWnd, const PAINTSTRUCT* lpPaint)
 int MyFillRect(HDC hDC, const RECT* lprc, HBRUSH hbr)
 {
     int ret = _FillRect_(hDC, lprc, hbr);
+    LastErrorGuard guard;
+
     DrawPaneBackground(hDC, lprc);
     return ret;
 }
@@ -1085,6 +1130,8 @@ int MyFillRect(HDC hDC, const RECT* lprc, HBRUSH hbr)
 HDC MyCreateCompatibleDC(HDC hDC)
 {
     HDC retDC = _CreateCompatibleDC_(hDC);
+    LastErrorGuard guard;
+
     if (retDC && hDC)
     {
         HWND wndFromDc = WindowFromDC(hDC);
@@ -1121,6 +1168,8 @@ HPAINTBUFFER WINAPI MyBeginBufferedPaint(
     HDC* phdc)
 {
     HPAINTBUFFER hBuf = _BeginBufferedPaint_(hdcTarget, prcTarget, dwFormat, pPaintParams, phdc);
+    LastErrorGuard guard;
+
     if (hBuf && phdc && *phdc && hdcTarget)
     {
         HWND wndFromDc = WindowFromDC(hdcTarget);
@@ -1172,6 +1221,8 @@ BOOL WINAPI MyExtTextOutW(
     const INT* lpDx)
 {
     BOOL ret = _ExtTextOutW_(hdc, x, y, options, lprect, lpString, c, lpDx);
+    LastErrorGuard guard;
+
     if (ret && c == 0 && (options & ETO_OPAQUE) && lprect != nullptr)
     {
         DrawPaneBackground(hdc, lprect);
