@@ -1,5 +1,5 @@
 /*
-* 文件资源管理器背景工具扩展 (Win10 中+右两栏无缝大图 & 预缩放缓存极速版)
+* 文件资源管理器背景工具扩展 (Win10 中+右两栏无缝大图 & 预缩放缓存稳定极速版)
 * 
 * Author: Maple (Modified for Middle+Right Seamless Background, Hot-Reload & Fast Cache)
 * date: 2021-7-13 Create
@@ -82,8 +82,6 @@ std::unordered_map<HWND, DWORD> m_hwndToThread;
 std::unordered_map<HDC, HWND> m_hdcToHwnd;
 std::unordered_map<HPAINTBUFFER, HDC> m_paintBufToHdc;
 
-std::mutex m_cacheMutex;            //串行化 Gdiplus::Bitmap 预缩放，防止多线程同时访问同一 src
-
 struct imgInfo
 {
     std::wstring fileName;
@@ -152,7 +150,9 @@ static std::shared_ptr<ScaledCache> GetOrBuildScaledCache(
     int posMode,
     SIZE canvasSize)
 {
-    if (!pBgBmp || !pBgBmp->src || canvasSize.cx <= 0 || canvasSize.cy <= 0)
+    if (!pBgBmp || !pBgBmp->pBmp || !pBgBmp->pMem)
+        return nullptr;
+    if (canvasSize.cx <= 0 || canvasSize.cy <= 0 || canvasSize.cx > 16384 || canvasSize.cy > 16384)
         return nullptr;
 
     {
@@ -172,7 +172,14 @@ static std::shared_ptr<ScaledCache> GetOrBuildScaledCache(
         }
     }
 
-    // 计算缩放目标尺寸
+    // 直接从已解码的独立 DIBSection 获取只读像素指针，完全不依赖 IStream
+    DIBSECTION ds{};
+    if (GetObjectW(pBgBmp->pBmp, sizeof(ds), &ds) != sizeof(ds) ||
+        !ds.dsBm.bmBits || ds.dsBm.bmWidth <= 0 || ds.dsBm.bmHeight <= 0 || ds.dsBm.bmWidthBytes <= 0)
+    {
+        return nullptr;
+    }
+
     POINT rootPos = { 0, 0 };
     SIZE dstSize = canvasSize;
     if (posMode == 6)
@@ -221,20 +228,36 @@ static std::shared_ptr<ScaledCache> GetOrBuildScaledCache(
 
     memset(bits, 0, (size_t)canvasSize.cx * (size_t)canvasSize.cy * 4);
 
+    bool ok = false;
     {
-        std::lock_guard<std::mutex> cacheLock(m_cacheMutex);
-        Gdiplus::Bitmap cacheBmp(
+        Gdiplus::Bitmap srcWrap(
+            ds.dsBm.bmWidth,
+            ds.dsBm.bmHeight,
+            ds.dsBm.bmWidthBytes,
+            PixelFormat32bppPARGB,
+            (BYTE*)ds.dsBm.bmBits);
+        Gdiplus::Bitmap dstWrap(
             canvasSize.cx,
             canvasSize.cy,
             canvasSize.cx * 4,
             PixelFormat32bppPARGB,
             (BYTE*)bits);
-        Gdiplus::Graphics g(&cacheBmp);
-        g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
-        g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
-        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
-        g.DrawImage(pBgBmp->src, (INT)rootPos.x, (INT)rootPos.y, (INT)dstSize.cx, (INT)dstSize.cy);
-        g.Flush(Gdiplus::FlushIntentionSync);
+
+        if (srcWrap.GetLastStatus() == Gdiplus::Ok && dstWrap.GetLastStatus() == Gdiplus::Ok)
+        {
+            Gdiplus::Graphics g(&dstWrap);
+            g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
+            g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
+            g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+            ok = (g.DrawImage(&srcWrap, (INT)rootPos.x, (INT)rootPos.y, (INT)dstSize.cx, (INT)dstSize.cy) == Gdiplus::Ok);
+            g.Flush(Gdiplus::FlushIntentionSync);
+        }
+    }
+
+    if (!ok)
+    {
+        DeleteObject(hBmp);
+        return nullptr;
     }
 
     HDC pMem = CreateCompatibleDC(nullptr);
@@ -407,13 +430,13 @@ void LoadSettings(bool loadimg)
                           (m_lastLoadCustom != isCustom) ||
                           (m_lastLoadFolder != folder);
 
-        // 配置和图片目录均未变动时直接跳过扫盘和解码
         if (!dirChanged)
         {
             m_hasLoadedCfgOnce = true;
             return;
         }
 
+        bool updateDirTime = true;
         if (hasDirTime)
         {
             std::vector<std::wstring> fileList;
@@ -429,34 +452,28 @@ void LoadSettings(bool loadimg)
             }
             else
             {
+                size_t expectedCount = (!isRandom && !isCustom) ? 1 : fileList.size();
                 bool needReload = false;
                 {
                     std::lock_guard<std::mutex> cfgLock(m_cfgMutex);
                     if (!m_hasLoadedCfgOnce ||
                         m_lastLoadRandom != isRandom ||
                         m_lastLoadCustom != isCustom ||
-                        m_lastLoadFolder != folder)
+                        m_lastLoadFolder != folder ||
+                        m_config.imageList.size() != expectedCount)
                     {
                         needReload = true;
                     }
                     else
                     {
-                        size_t expectedCount = (!isRandom && !isCustom) ? 1 : fileList.size();
-                        if (m_config.imageList.size() != expectedCount)
+                        for (size_t i = 0; i < expectedCount; i++)
                         {
-                            needReload = true;
-                        }
-                        else
-                        {
-                            for (size_t i = 0; i < expectedCount; i++)
+                            const auto& file = fileList[i];
+                            const auto& img = m_config.imageList[i];
+                            if (GetFileSize(file) != img.fileSize || GetFileName(file) != img.fileName)
                             {
-                                const auto& file = fileList[i];
-                                const auto& img = m_config.imageList[i];
-                                if (GetFileSize(file) != img.fileSize || GetFileName(file) != img.fileName)
-                                {
-                                    needReload = true;
-                                    break;
-                                }
+                                needReload = true;
+                                break;
                             }
                         }
                     }
@@ -468,13 +485,16 @@ void LoadSettings(bool loadimg)
                     for (const auto& i : fileList)
                     {
                         auto bmp = std::make_shared<BitmapGDI>(i);
-                        if (bmp->src)
+                        if (bmp->pMem && bmp->pBmp && bmp->Size.cx > 0 && bmp->Size.cy > 0)
                         {
                             newList.push_back({ GetFileName(i), GetFileSize(i), bmp });
                         }
-                        /*非随机且非自定义时，只加载一张*/
                         if (!isRandom && !isCustom) break;
                     }
+
+                    // 若有图片刚拖进来还没写完导致暂时加载不全，下次切目录会重试
+                    if (newList.size() < expectedCount)
+                        updateDirTime = false;
 
                     std::lock_guard<std::mutex> cfgLock(m_cfgMutex);
                     m_config.imageList.swap(newList);
@@ -486,8 +506,11 @@ void LoadSettings(bool loadimg)
             MessageBoxW(0, L"文件资源管理器背景目录不存在，因此扩展不会有任何效果.", L"缺少图片目录", MB_ICONERROR);
         }
 
-        m_lastImgDirWriteTime = dirTime;
-        m_hasImgDirWriteTime = hasDirTime;
+        if (updateDirTime)
+        {
+            m_lastImgDirWriteTime = dirTime;
+            m_hasImgDirWriteTime = hasDirTime;
+        }
         m_lastLoadRandom = isRandom;
         m_lastLoadCustom = isCustom;
         m_lastLoadFolder = folder;
@@ -651,7 +674,7 @@ static void DrawPaneBackground(HDC hDC, const RECT* lprc)
         imgAlpha = m_config.imgAlpha;
     }
 
-    if (!pBgBmp || !pBgBmp->pMem || pBgBmp->Size.cx <= 0 || pBgBmp->Size.cy <= 0)
+    if (!pBgBmp || !pBgBmp->pMem || !pBgBmp->pBmp || pBgBmp->Size.cx <= 0 || pBgBmp->Size.cy <= 0)
         return;
 
     if (!hRootWnd || !IsWindow(hRootWnd))
@@ -863,7 +886,6 @@ void OnDocComplete(std::wstring path, DWORD threadID)
     int customIndex = -1;
     if (isCustom)
     {
-        // 在锁外读取 ini，避免阻塞绘制线程
         std::wstring fileName = GetIniString(GetCurDllDir() + L"\\config.ini", std::move(path), L"img");
         if (!fileName.empty())
         {
