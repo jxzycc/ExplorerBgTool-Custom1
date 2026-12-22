@@ -1,7 +1,7 @@
 /*
-* 文件资源管理器背景工具扩展 (Win10 中+右两栏无缝大图 & 热重载随机版)
+* 文件资源管理器背景工具扩展 (Win10 中+右两栏无缝大图 & 预缩放缓存极速版)
 * 
-* Author: Maple (Modified for Middle+Right Seamless Background & Hot-Reload)
+* Author: Maple (Modified for Middle+Right Seamless Background, Hot-Reload & Fast Cache)
 * date: 2021-7-13 Create
 * Copyright winmoes.com
 */
@@ -41,6 +41,22 @@ bool m_isInitHook = false;          //Hook初始化标志 Hook init flag
 
 ULONG_PTR m_gdiplusToken = 0;       //GDI初始化标志 GDI Init flag
 
+// 预缩放后的画布缓存 (1:1 AlphaBlend，避免每次重绘让 CPU 现场拉伸大图)
+struct ScaledCache
+{
+    std::shared_ptr<BitmapGDI> srcRef;
+    int posMode = -1;
+    SIZE canvasSize{ 0, 0 };
+    HDC pMem = nullptr;
+    HBITMAP pBmp = nullptr;
+
+    ~ScaledCache()
+    {
+        if (pMem) DeleteDC(pMem);
+        if (pBmp) DeleteObject(pBmp);
+    }
+};
+
 struct TrackedWndInfo
 {
     HWND hRootWnd = nullptr;        //中+右共同的容器窗口 (DUIViewWndClassName / ShellTabWindowClass)
@@ -56,6 +72,7 @@ struct ThreadWindowGroup
     bool hasImgIndex = false;
     bool initialDocDone = false;    //首次打开页面不重复闪切，之后切文件夹再随机换图
     HWND hShellView = nullptr;      //中间文件区外壳 (SHELLDLL_DefView)，用来确定中栏左边界
+    std::shared_ptr<ScaledCache> scaledCache;
     std::unordered_map<HWND, TrackedWndInfo> wnds;
 };
 
@@ -64,6 +81,8 @@ std::unordered_map<DWORD, ThreadWindowGroup> m_threadGroups;
 std::unordered_map<HWND, DWORD> m_hwndToThread;
 std::unordered_map<HDC, HWND> m_hdcToHwnd;
 std::unordered_map<HPAINTBUFFER, HDC> m_paintBufToHdc;
+
+std::mutex m_cacheMutex;            //串行化 Gdiplus::Bitmap 预缩放，防止多线程同时访问同一 src
 
 struct imgInfo
 {
@@ -93,8 +112,11 @@ struct Config
 
 std::mutex m_cfgMutex;                  //保护 m_config 读写，避免绘制线程与重载线程冲突
 std::mutex m_cfgLoadMutex;              //串行化 LoadSettings
-ULONGLONG m_lastCfgTick = 0;
 bool m_hasLoadedCfgOnce = false;
+FILETIME m_lastCfgWriteTime{};
+FILETIME m_lastImgDirWriteTime{};
+bool m_hasCfgWriteTime = false;
+bool m_hasImgDirWriteTime = false;
 bool m_lastLoadRandom = true;
 bool m_lastLoadCustom = false;
 std::wstring m_lastLoadFolder;
@@ -109,6 +131,136 @@ std::uniform_int_distribution<> dis(0, INT_MAX);
 #pragma endregion
 
 extern void LoadSettings(bool loadimg); //加载dll设置
+
+static bool GetPathWriteTime(const std::wstring& path, FILETIME& outTime)
+{
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data))
+        return false;
+    outTime = data.ftLastWriteTime;
+    return true;
+}
+
+static bool FileTimeEqual(const FILETIME& a, const FILETIME& b)
+{
+    return a.dwLowDateTime == b.dwLowDateTime && a.dwHighDateTime == b.dwHighDateTime;
+}
+
+static std::shared_ptr<ScaledCache> GetOrBuildScaledCache(
+    DWORD tid,
+    const std::shared_ptr<BitmapGDI>& pBgBmp,
+    int posMode,
+    SIZE canvasSize)
+{
+    if (!pBgBmp || !pBgBmp->src || canvasSize.cx <= 0 || canvasSize.cy <= 0)
+        return nullptr;
+
+    {
+        std::lock_guard<std::mutex> lock(m_duiMutex);
+        auto grpIt = m_threadGroups.find(tid);
+        if (grpIt != m_threadGroups.end() && grpIt->second.scaledCache)
+        {
+            const auto& c = grpIt->second.scaledCache;
+            if (c->srcRef.get() == pBgBmp.get() &&
+                c->posMode == posMode &&
+                c->canvasSize.cx == canvasSize.cx &&
+                c->canvasSize.cy == canvasSize.cy &&
+                c->pMem && c->pBmp)
+            {
+                return c;
+            }
+        }
+    }
+
+    // 计算缩放目标尺寸
+    POINT rootPos = { 0, 0 };
+    SIZE dstSize = canvasSize;
+    if (posMode == 6)
+    {
+        static auto calcAspectRatio = [](int fromWidth, int fromHeight, int toWidthOrHeight, bool isWidth)
+        {
+            if (isWidth)
+                return (int)std::round(((float)fromHeight * ((float)toWidthOrHeight / (float)fromWidth)));
+            return (int)std::round(((float)fromWidth * ((float)toWidthOrHeight / (float)fromHeight)));
+        };
+
+        int newWidth = calcAspectRatio(pBgBmp->Size.cx, pBgBmp->Size.cy, canvasSize.cy, false);
+        int newHeight = canvasSize.cy;
+        rootPos.x = newWidth - canvasSize.cx;
+        rootPos.x /= 2;
+        if (rootPos.x != 0) rootPos.x = -rootPos.x;
+        rootPos.y = 0;
+
+        if (newWidth < canvasSize.cx)
+        {
+            newWidth = canvasSize.cx;
+            newHeight = calcAspectRatio(pBgBmp->Size.cx, pBgBmp->Size.cy, canvasSize.cx, true);
+            rootPos.x = 0;
+            rootPos.y = newHeight - canvasSize.cy;
+            rootPos.y /= 2;
+            if (rootPos.y != 0) rootPos.y = -rootPos.y;
+        }
+        dstSize = { newWidth, newHeight };
+    }
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = canvasSize.cx;
+    bmi.bmiHeader.biHeight = -canvasSize.cy; // top-down，与 Gdiplus 像素行顺序一致
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HBITMAP hBmp = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!hBmp || !bits)
+    {
+        if (hBmp) DeleteObject(hBmp);
+        return nullptr;
+    }
+
+    memset(bits, 0, (size_t)canvasSize.cx * (size_t)canvasSize.cy * 4);
+
+    {
+        std::lock_guard<std::mutex> cacheLock(m_cacheMutex);
+        Gdiplus::Bitmap cacheBmp(
+            canvasSize.cx,
+            canvasSize.cy,
+            canvasSize.cx * 4,
+            PixelFormat32bppPARGB,
+            (BYTE*)bits);
+        Gdiplus::Graphics g(&cacheBmp);
+        g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
+        g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+        g.DrawImage(pBgBmp->src, (INT)rootPos.x, (INT)rootPos.y, (INT)dstSize.cx, (INT)dstSize.cy);
+        g.Flush(Gdiplus::FlushIntentionSync);
+    }
+
+    HDC pMem = CreateCompatibleDC(nullptr);
+    if (!pMem)
+    {
+        DeleteObject(hBmp);
+        return nullptr;
+    }
+    SelectObject(pMem, hBmp);
+
+    auto newCache = std::make_shared<ScaledCache>();
+    newCache->srcRef = pBgBmp;
+    newCache->posMode = posMode;
+    newCache->canvasSize = canvasSize;
+    newCache->pMem = pMem;
+    newCache->pBmp = hBmp;
+
+    {
+        std::lock_guard<std::mutex> lock(m_duiMutex);
+        auto grpIt = m_threadGroups.find(tid);
+        if (grpIt != m_threadGroups.end())
+            grpIt->second.scaledCache = newCache;
+    }
+
+    return newCache;
+}
 
 bool ShouldLoad()
 {
@@ -178,59 +330,91 @@ void LoadSettings(bool loadimg)
 {
     std::lock_guard<std::mutex> serialLock(m_cfgLoadMutex);
 
-    ULONGLONG now = GetTickCount64();
-    if (m_hasLoadedCfgOnce && (now - m_lastCfgTick) < 800)
-        return;
-    m_lastCfgTick = now;
+    std::wstring dllDir = GetCurDllDir();
+    std::wstring cfgPath = dllDir + L"\\config.ini";
 
-    //加载配置 Load config
-    std::wstring cfgPath = GetCurDllDir() + L"\\config.ini";
-    bool isRandom = (GetIniString(cfgPath, L"image", L"random") == L"true");
-    bool isCustom = (GetIniString(cfgPath, L"image", L"custom") == L"true");
-    bool noerror = (GetIniString(cfgPath, L"load", L"noerror") == L"true");
-    std::wstring folder = GetIniString(cfgPath, L"image", L"folder");
+    FILETIME cfgTime{};
+    bool hasCfgTime = GetPathWriteTime(cfgPath, cfgTime);
+    bool cfgChanged = !m_hasLoadedCfgOnce || (hasCfgTime != m_hasCfgWriteTime) || (hasCfgTime && !FileTimeEqual(cfgTime, m_lastCfgWriteTime));
 
-    //图片定位方式
-    int imgPosMode = 6;
-    std::wstring str = GetIniString(cfgPath, L"image", L"posType");
-    if (!str.empty())
+    bool isRandom = m_lastLoadRandom;
+    bool isCustom = m_lastLoadCustom;
+    bool noerror = false;
+    std::wstring folder = m_lastLoadFolder;
+
+    if (cfgChanged)
     {
-        try { imgPosMode = std::stoi(str); }
-        catch (...) { imgPosMode = 6; }
-        if (imgPosMode < 0 || imgPosMode > 6)
-            imgPosMode = 6;
-    }
+        isRandom = (GetIniString(cfgPath, L"image", L"random") == L"true");
+        isCustom = (GetIniString(cfgPath, L"image", L"custom") == L"true");
+        noerror = (GetIniString(cfgPath, L"load", L"noerror") == L"true");
+        folder = GetIniString(cfgPath, L"image", L"folder");
 
-    //图片透明度
-    BYTE imgAlpha = 165;
-    str = GetIniString(cfgPath, L"image", L"imgAlpha");
-    if (!str.empty())
-    {
-        int alpha = 165;
-        try { alpha = std::stoi(str); }
-        catch (...) { alpha = 165; }
-        if (alpha > 255) alpha = 255;
-        if (alpha < 0) alpha = 0;
-        imgAlpha = (BYTE)alpha;
-    }
+        //图片定位方式
+        int imgPosMode = 6;
+        std::wstring str = GetIniString(cfgPath, L"image", L"posType");
+        if (!str.empty())
+        {
+            try { imgPosMode = std::stoi(str); }
+            catch (...) { imgPosMode = 6; }
+            if (imgPosMode < 0 || imgPosMode > 6)
+                imgPosMode = 6;
+        }
 
+        //图片透明度
+        BYTE imgAlpha = 165;
+        str = GetIniString(cfgPath, L"image", L"imgAlpha");
+        if (!str.empty())
+        {
+            int alpha = 165;
+            try { alpha = std::stoi(str); }
+            catch (...) { alpha = 165; }
+            if (alpha > 255) alpha = 255;
+            if (alpha < 0) alpha = 0;
+            imgAlpha = (BYTE)alpha;
+        }
+
+        {
+            std::lock_guard<std::mutex> cfgLock(m_cfgMutex);
+            m_config.isRandom = isRandom;
+            m_config.isCustom = isCustom;
+            m_config.noerror = noerror;
+            m_config.folder = folder;
+            m_config.imgPosMode = imgPosMode;
+            m_config.imgAlpha = imgAlpha;
+        }
+
+        m_lastCfgWriteTime = cfgTime;
+        m_hasCfgWriteTime = hasCfgTime;
+    }
+    else
     {
         std::lock_guard<std::mutex> cfgLock(m_cfgMutex);
-        m_config.isRandom = isRandom;
-        m_config.isCustom = isCustom;
-        m_config.noerror = noerror;
-        m_config.folder = folder;
-        m_config.imgPosMode = imgPosMode;
-        m_config.imgAlpha = imgAlpha;
+        isRandom = m_config.isRandom;
+        isCustom = m_config.isCustom;
+        noerror = m_config.noerror;
+        folder = m_config.folder;
     }
 
-    //加载图像 Load Image (如果 Image 目录或配置发生变化则自动热重载)
-    if (loadimg) {
-        std::wstring imgPath = folder;
-        if (imgPath.empty())
-            imgPath = GetCurDllDir() + L"\\Image";
+    if (loadimg)
+    {
+        std::wstring imgPath = folder.empty() ? (dllDir + L"\\Image") : folder;
+        FILETIME dirTime{};
+        bool hasDirTime = GetPathWriteTime(imgPath, dirTime);
+        bool dirChanged = !m_hasLoadedCfgOnce ||
+                          (hasDirTime != m_hasImgDirWriteTime) ||
+                          (hasDirTime && !FileTimeEqual(dirTime, m_lastImgDirWriteTime)) ||
+                          (m_lastLoadRandom != isRandom) ||
+                          (m_lastLoadCustom != isCustom) ||
+                          (m_lastLoadFolder != folder);
 
-        if (FileIsExist(imgPath))
+        // 配置和图片目录均未变动时直接跳过扫盘和解码
+        if (!dirChanged)
+        {
+            m_hasLoadedCfgOnce = true;
+            return;
+        }
+
+        if (hasDirTime)
         {
             std::vector<std::wstring> fileList;
             EnumFiles(imgPath, L"*.png", fileList);
@@ -242,69 +426,71 @@ void LoadSettings(bool loadimg)
                     MessageBoxW(0, L"文件资源管理器背景目录没有文件，因此扩展不会有任何效果.", L"缺少图片文件", MB_ICONERROR);
                 std::lock_guard<std::mutex> cfgLock(m_cfgMutex);
                 m_config.imageList.clear();
-                m_hasLoadedCfgOnce = true;
-                return;
             }
-
-            bool needReload = false;
+            else
             {
-                std::lock_guard<std::mutex> cfgLock(m_cfgMutex);
-                if (!m_hasLoadedCfgOnce ||
-                    m_lastLoadRandom != isRandom ||
-                    m_lastLoadCustom != isCustom ||
-                    m_lastLoadFolder != folder)
+                bool needReload = false;
                 {
-                    needReload = true;
-                }
-                else
-                {
-                    size_t expectedCount = (!isRandom && !isCustom) ? 1 : fileList.size();
-                    if (m_config.imageList.size() != expectedCount)
+                    std::lock_guard<std::mutex> cfgLock(m_cfgMutex);
+                    if (!m_hasLoadedCfgOnce ||
+                        m_lastLoadRandom != isRandom ||
+                        m_lastLoadCustom != isCustom ||
+                        m_lastLoadFolder != folder)
                     {
                         needReload = true;
                     }
                     else
                     {
-                        for (size_t i = 0; i < expectedCount; i++)
+                        size_t expectedCount = (!isRandom && !isCustom) ? 1 : fileList.size();
+                        if (m_config.imageList.size() != expectedCount)
                         {
-                            const auto& file = fileList[i];
-                            const auto& img = m_config.imageList[i];
-                            if (GetFileSize(file) != img.fileSize || GetFileName(file) != img.fileName)
+                            needReload = true;
+                        }
+                        else
+                        {
+                            for (size_t i = 0; i < expectedCount; i++)
                             {
-                                needReload = true;
-                                break;
+                                const auto& file = fileList[i];
+                                const auto& img = m_config.imageList[i];
+                                if (GetFileSize(file) != img.fileSize || GetFileName(file) != img.fileName)
+                                {
+                                    needReload = true;
+                                    break;
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            if (needReload)
-            {
-                std::vector<imgInfo> newList;
-                for (const auto& i : fileList)
+                if (needReload)
                 {
-                    auto bmp = std::make_shared<BitmapGDI>(i);
-                    if (bmp->src)
+                    std::vector<imgInfo> newList;
+                    for (const auto& i : fileList)
                     {
-                        newList.push_back({ GetFileName(i), GetFileSize(i), bmp });
+                        auto bmp = std::make_shared<BitmapGDI>(i);
+                        if (bmp->src)
+                        {
+                            newList.push_back({ GetFileName(i), GetFileSize(i), bmp });
+                        }
+                        /*非随机且非自定义时，只加载一张*/
+                        if (!isRandom && !isCustom) break;
                     }
-                    /*非随机且非自定义时，只加载一张*/
-                    if (!isRandom && !isCustom) break;
-                }
 
-                {
                     std::lock_guard<std::mutex> cfgLock(m_cfgMutex);
                     m_config.imageList.swap(newList);
-                    m_lastLoadRandom = isRandom;
-                    m_lastLoadCustom = isCustom;
-                    m_lastLoadFolder = folder;
                 }
             }
         }
-        else if (!noerror && !m_hasLoadedCfgOnce) {
+        else if (!noerror && !m_hasLoadedCfgOnce)
+        {
             MessageBoxW(0, L"文件资源管理器背景目录不存在，因此扩展不会有任何效果.", L"缺少图片目录", MB_ICONERROR);
         }
+
+        m_lastImgDirWriteTime = dirTime;
+        m_hasImgDirWriteTime = hasDirTime;
+        m_lastLoadRandom = isRandom;
+        m_lastLoadCustom = isCustom;
+        m_lastLoadFolder = folder;
     }
 
     m_hasLoadedCfgOnce = true;
@@ -374,18 +560,15 @@ static bool IdentifyExplorerPane(HWND hWnd, HWND hWndParent, const std::wstring&
     bool matched = false;
     if (className == L"DirectUIHWND")
     {
-        // 仅接管：中间文件区、外层布局容器(含右侧详细信息窗格/空预览/分隔区)、预览宿主内DirectUI
         if (parentCls == L"SHELLDLL_DefView" || isDirectChildOfDUIView || underPreviewHost)
             matched = true;
     }
     else if (className == L"Shell Preview Extension Host")
     {
-        // 右侧预览窗格宿主
         matched = true;
     }
     else if (className == L"Static")
     {
-        // 仅接管预览窗格里的提示标签
         if (underPreviewHost)
             matched = true;
     }
@@ -408,6 +591,7 @@ static void DrawPaneBackground(HDC hDC, const RECT* lprc)
     HWND hWnd = nullptr;
     HWND hRootWnd = nullptr;
     HWND hShellView = nullptr;
+    DWORD tid = 0;
     int imgIndex = 0;
     SIZE lastRootSize{ 0, 0 };
     POINT lastOffset{ 0, 0 };
@@ -435,7 +619,8 @@ static void DrawPaneBackground(HDC hDC, const RECT* lprc)
         if (thrIt == m_hwndToThread.end())
             return;
 
-        auto grpIt = m_threadGroups.find(thrIt->second);
+        tid = thrIt->second;
+        auto grpIt = m_threadGroups.find(tid);
         if (grpIt == m_threadGroups.end())
             return;
 
@@ -499,7 +684,6 @@ static void DrawPaneBackground(HDC hDC, const RECT* lprc)
     if (hWnd != hRootWnd)
         MapWindowPoints(hWnd, hRootWnd, &offset, 1);
 
-    // 尺寸、拖动分隔条或左侧栏开关导致位置变化时触发重绘防止残留
     if (!hasLastBounds ||
         lastRootSize.cx != rootSize.cx ||
         lastRootSize.cy != rootSize.cy ||
@@ -537,84 +721,74 @@ static void DrawPaneBackground(HDC hDC, const RECT* lprc)
     if (clipLeft >= lprc->right)
         return;
 
-    // 基于【中+右】合并画布的完整尺寸计算大图位置
-    POINT rootPos = { 0, 0 };
-    SIZE dstSize = { pBgBmp->Size.cx, pBgBmp->Size.cy };
-    switch (imgPosMode)
+    HDC srcDC = pBgBmp->pMem;
+    LONG imgLeft = minLocalX;
+    LONG imgTop = -offset.y;
+    LONG imgW = pBgBmp->Size.cx;
+    LONG imgH = pBgBmp->Size.cy;
+
+    std::shared_ptr<ScaledCache> cached;
+    if (imgPosMode == 5 || imgPosMode == 6)
     {
-    case 0://左上
-        rootPos = { 0, 0 };
-        break;
-    case 1://右上
-        rootPos.x = canvasSize.cx - pBgBmp->Size.cx;
-        rootPos.y = 0;
-        break;
-    case 2://左下
-        rootPos.x = 0;
-        rootPos.y = canvasSize.cy - pBgBmp->Size.cy;
-        break;
-    case 3://右下
-        rootPos.x = canvasSize.cx - pBgBmp->Size.cx;
-        rootPos.y = canvasSize.cy - pBgBmp->Size.cy;
-        break;
-    case 4://居中正常显示
-        rootPos.x = (canvasSize.cx - pBgBmp->Size.cx) >> 1;
-        rootPos.y = (canvasSize.cy - pBgBmp->Size.cy) >> 1;
-        break;
-    case 5://缩放
-        rootPos.x = 0;
-        rootPos.y = 0;
-        dstSize = { canvasSize.cx, canvasSize.cy };
-        break;
-    case 6://缩放并填充
+        // 使用预缩放缓存图：全程 1:1 脏矩形极速贴图，CPU 零重复缩放
+        cached = GetOrBuildScaledCache(tid, pBgBmp, imgPosMode, canvasSize);
+        if (!cached || !cached->pMem)
+            return;
+        srcDC = cached->pMem;
+        imgW = cached->canvasSize.cx;
+        imgH = cached->canvasSize.cy;
+    }
+    else
+    {
+        POINT rootPos = { 0, 0 };
+        switch (imgPosMode)
         {
-            static auto calcAspectRatio = [](int fromWidth, int fromHeight, int toWidthOrHeight, bool isWidth)
-            {
-                if (isWidth) {
-                    return (int)std::round(((float)fromHeight * ((float)toWidthOrHeight / (float)fromWidth)));
-                }
-                else {
-                    return (int)std::round(((float)fromWidth * ((float)toWidthOrHeight / (float)fromHeight)));
-                }
-            };
-
-            //按高等比例拉伸
-            int newWidth = calcAspectRatio(pBgBmp->Size.cx, pBgBmp->Size.cy, canvasSize.cy, false);
-            int newHeight = canvasSize.cy;
-
-            rootPos.x = newWidth - canvasSize.cx;
-            rootPos.x /= 2;//居中
-            if (rootPos.x != 0) rootPos.x = -rootPos.x;
+        case 0://左上
+            rootPos = { 0, 0 };
+            break;
+        case 1://右上
+            rootPos.x = canvasSize.cx - pBgBmp->Size.cx;
             rootPos.y = 0;
-
-            //按高不足以填充宽 按宽
-            if (newWidth < canvasSize.cx) {
-                newWidth = canvasSize.cx;
-                newHeight = calcAspectRatio(pBgBmp->Size.cx, pBgBmp->Size.cy, canvasSize.cx, true);
-                rootPos.x = 0;
-                rootPos.y = newHeight - canvasSize.cy;
-                rootPos.y /= 2;//居中
-                if (rootPos.y != 0) rootPos.y = -rootPos.y;
-            }
-            dstSize = { newWidth, newHeight };
+            break;
+        case 2://左下
+            rootPos.x = 0;
+            rootPos.y = canvasSize.cy - pBgBmp->Size.cy;
+            break;
+        case 3://右下
+            rootPos.x = canvasSize.cx - pBgBmp->Size.cx;
+            rootPos.y = canvasSize.cy - pBgBmp->Size.cy;
+            break;
+        case 4://居中
+            rootPos.x = (canvasSize.cx - pBgBmp->Size.cx) >> 1;
+            rootPos.y = (canvasSize.cy - pBgBmp->Size.cy) >> 1;
+            break;
+        default:
+            rootPos.x = canvasSize.cx - pBgBmp->Size.cx;
+            rootPos.y = canvasSize.cy - pBgBmp->Size.cy;
+            break;
         }
-        break;
-    default:
-        rootPos.x = canvasSize.cx - pBgBmp->Size.cx;
-        rootPos.y = canvasSize.cy - pBgBmp->Size.cy;
-        break;
+        imgLeft = canvasX + rootPos.x - offset.x;
+        imgTop = rootPos.y - offset.y;
     }
 
-    // 加上画布左起点 canvasX 并减去当前子窗口偏移，实现中+右两栏像素级无缝衔接
-    POINT pos = { canvasX + rootPos.x - offset.x, rootPos.y - offset.y };
+    // 精确求“当前脏矩形”与“图片显示区域”的交集，只混合真正可见的像素
+    LONG drawLeft = (clipLeft > imgLeft) ? clipLeft : imgLeft;
+    LONG drawTop = (lprc->top > imgTop) ? lprc->top : imgTop;
+    LONG imgRight = imgLeft + imgW;
+    LONG imgBottom = imgTop + imgH;
+    LONG drawRight = (lprc->right < imgRight) ? lprc->right : imgRight;
+    LONG drawBottom = (lprc->bottom < imgBottom) ? lprc->bottom : imgBottom;
 
-    SaveDC(hDC);
-    IntersectClipRect(hDC, clipLeft, lprc->top, lprc->right, lprc->bottom);
+    if (drawLeft >= drawRight || drawTop >= drawBottom)
+        return;
+
+    LONG drawW = drawRight - drawLeft;
+    LONG drawH = drawBottom - drawTop;
+    LONG srcX = drawLeft - imgLeft;
+    LONG srcY = drawTop - imgTop;
 
     BLENDFUNCTION bf = { AC_SRC_OVER, 0, imgAlpha, AC_SRC_ALPHA };
-    AlphaBlend(hDC, pos.x, pos.y, dstSize.cx, dstSize.cy, pBgBmp->pMem, 0, 0, pBgBmp->Size.cx, pBgBmp->Size.cy, bf);
-
-    RestoreDC(hDC, -1);
+    AlphaBlend(hDC, drawLeft, drawTop, drawW, drawH, srcDC, srcX, srcY, drawW, drawH, bf);
 }
 
 /*
@@ -627,11 +801,9 @@ void OnWindowLoad()
     if (GetKeyState(VK_ESCAPE) < 0)
         return;
 
-    //在开机的时候系统就会加载此动态库 那时候启用HOOK是会失败的 等创建窗口的时候再初始化HOOK
     if (!m_isInitHook)
     {
         CoInitialize(nullptr);
-        //初始化 Gdiplus Init GdiPlus
         GdiplusStartupInput StartupInput;
         GdiplusStartup(&m_gdiplusToken, &StartupInput, NULL);
 
@@ -642,7 +814,6 @@ void OnWindowLoad()
         freopen_s(&pOut, "conout$", "w", stderr);
         std::wcout.imbue(std::locale("chs"));
 #endif
-        //创建钩子 CreateHook
         if (MH_Initialize() == MH_OK)
         {
             CreateMHook(CreateWindowExW, MyCreateWindowExW, _CreateWindowExW_, 1);
@@ -678,33 +849,35 @@ void OnDocComplete(std::wstring path, DWORD threadID)
 
     bool isCustom = false;
     bool isRandom = true;
-    int customIndex = -1;
     size_t imgCount = 0;
     {
         std::lock_guard<std::mutex> cfgLock(m_cfgMutex);
         isCustom = m_config.isCustom;
         isRandom = m_config.isRandom;
         imgCount = m_config.imageList.size();
-
-        if (isCustom && imgCount > 0)
-        {
-            std::wstring fileName = GetIniString(GetCurDllDir() + L"\\config.ini", std::move(path), L"img");
-            if (!fileName.empty())
-            {
-                for (size_t i = 0; i < imgCount; i++)
-                {
-                    if (m_config.imageList[i].fileName == fileName)
-                    {
-                        customIndex = (int)i;
-                        break;
-                    }
-                }
-            }
-        }
     }
 
     if (imgCount == 0)
         return;
+
+    int customIndex = -1;
+    if (isCustom)
+    {
+        // 在锁外读取 ini，避免阻塞绘制线程
+        std::wstring fileName = GetIniString(GetCurDllDir() + L"\\config.ini", std::move(path), L"img");
+        if (!fileName.empty())
+        {
+            std::lock_guard<std::mutex> cfgLock(m_cfgMutex);
+            for (size_t i = 0; i < m_config.imageList.size(); i++)
+            {
+                if (m_config.imageList[i].fileName == fileName)
+                {
+                    customIndex = (int)i;
+                    break;
+                }
+            }
+        }
+    }
 
     std::vector<HWND> wndsToRefresh;
     {
