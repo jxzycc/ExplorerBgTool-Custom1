@@ -1,4 +1,4 @@
-﻿/*
+/*
 * BHO组件加载器
 *
 * Author: Maple
@@ -281,13 +281,27 @@ STDMETHODIMP CIDispatch::Invoke(DISPID dispIdMember, REFIID riid, LCID lcid, WOR
 	case DISPID_NAVIGATECOMPLETE2:
 		break;
 	case DISPID_DOCUMENTCOMPLETE:
-		if (pDispParams->cArgs > 0 && pDispParams->rgvarg && pDispParams->rgvarg->pvarVal && pDispParams->rgvarg->pvarVal->bstrVal)
+		if (pDispParams->cArgs > 0 && pDispParams->rgvarg)
 		{
-			std::wstring path = (wchar_t*)pDispParams->rgvarg->pvarVal->bstrVal;
-			if (path != m_lastpath)
+			VARIANT* arg = &pDispParams->rgvarg[0];
+			if (arg->vt == (VT_VARIANT | VT_BYREF) && arg->pvarVal &&
+				arg->pvarVal->vt == VT_BSTR && arg->pvarVal->bstrVal)
 			{
-				m_lastpath = path;
-				OnDocComplete(path, GetCurrentThreadId());
+				std::wstring path = (wchar_t*)arg->pvarVal->bstrVal;
+				if (path != m_lastpath)
+				{
+					m_lastpath = path;
+					OnDocComplete(path, GetCurrentThreadId());
+				}
+			}
+			else if (arg->vt == VT_BSTR && arg->bstrVal)
+			{
+				std::wstring path = (wchar_t*)arg->bstrVal;
+				if (path != m_lastpath)
+				{
+					m_lastpath = path;
+					OnDocComplete(path, GetCurrentThreadId());
+				}
 			}
 		}
 		break;
