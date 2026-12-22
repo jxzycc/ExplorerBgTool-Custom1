@@ -140,36 +140,84 @@ BitmapGDI::BitmapGDI(std::wstring path)
 	//这样加载是为了防止文件被占用
 	FILE* file = nullptr;
 	_wfopen_s(&file, path.c_str(), L"rb");
-	if (file) {
-		fseek(file, 0L, SEEK_END);
-		long len = ftell(file);
-		rewind(file);
-		if (len > 0)
+	if (!file)
+		return;
+
+	fseek(file, 0L, SEEK_END);
+	long len = ftell(file);
+	rewind(file);
+	if (len <= 0)
+	{
+		fclose(file);
+		return;
+	}
+
+	std::vector<BYTE> data((size_t)len);
+	size_t readBytes = fread(data.data(), 1, (size_t)len, file);
+	fclose(file);
+	if (readBytes == 0)
+		return;
+
+	IStream* stream = SHCreateMemStream(data.data(), (UINT)readBytes);
+	if (!stream)
+		return;
+
+	// 解码期间保持 stream 存活，解码完直接写入独立的 32 位 DIBSection，彻底脱离 IStream
+	Gdiplus::Bitmap* tmpSrc = Gdiplus::Bitmap::FromStream(stream);
+	if (tmpSrc && tmpSrc->GetLastStatus() == Gdiplus::Ok)
+	{
+		UINT w = tmpSrc->GetWidth();
+		UINT h = tmpSrc->GetHeight();
+		if (w > 0 && h > 0 && w <= 16384 && h <= 16384)
 		{
-			BYTE* pdata = new BYTE[len];
-			fread(pdata, 1, len, file);
-			fclose(file);
+			BITMAPINFO bmi{};
+			bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+			bmi.bmiHeader.biWidth = (LONG)w;
+			bmi.bmiHeader.biHeight = -(LONG)h; // top-down，与 Gdiplus 行顺序一致
+			bmi.bmiHeader.biPlanes = 1;
+			bmi.bmiHeader.biBitCount = 32;
+			bmi.bmiHeader.biCompression = BI_RGB;
 
-			IStream* stream = SHCreateMemStream(pdata, len);
-			delete[] pdata;
+			void* bits = nullptr;
+			HBITMAP hBmp = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+			if (hBmp && bits)
+			{
+				memset(bits, 0, (size_t)w * (size_t)h * 4);
+				{
+					Gdiplus::Bitmap dst((INT)w, (INT)h, (INT)(w * 4), PixelFormat32bppPARGB, (BYTE*)bits);
+					if (dst.GetLastStatus() == Gdiplus::Ok)
+					{
+						Gdiplus::Graphics g(&dst);
+						g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
+						g.SetInterpolationMode(Gdiplus::InterpolationModeNearestNeighbor);
+						g.DrawImage(tmpSrc, 0, 0, (INT)w, (INT)h);
+						g.Flush(Gdiplus::FlushIntentionSync);
+					}
+				}
 
-			src = Gdiplus::Bitmap::FromStream(stream);
-			if (src) {
-				pMem = CreateCompatibleDC(0);
-				Size = { (LONG)src->GetWidth(), (LONG)src->GetHeight() };
-				src->GetHBITMAP(0, &pBmp);
-				SelectObject(pMem, pBmp);
-
-				stream->Release();
+				HDC hMem = CreateCompatibleDC(nullptr);
+				if (hMem)
+				{
+					SelectObject(hMem, hBmp);
+					pMem = hMem;
+					pBmp = hBmp;
+					Size = { (LONG)w, (LONG)h };
+				}
+				else
+				{
+					DeleteObject(hBmp);
+				}
 			}
-			else if (stream)
-				stream->Release();
-		}
-		else
-		{
-			fclose(file);
+			else if (hBmp)
+			{
+				DeleteObject(hBmp);
+			}
 		}
 	}
+
+	delete tmpSrc;
+	stream->Release();
+	src = nullptr;
 }
 
 BitmapGDI::~BitmapGDI()
