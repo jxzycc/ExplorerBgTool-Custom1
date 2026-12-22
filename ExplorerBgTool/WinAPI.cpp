@@ -1,4 +1,4 @@
-﻿/*
+/*
 * WinAPI声明
 *
 * Author: Maple
@@ -68,25 +68,22 @@ std::wstring GetWindowClassName(HWND hWnd)
 
 std::wstring GetIniString(std::wstring FilePath, std::wstring AppName, std::wstring KeyName)
 {
-	if (FileIsExist(FilePath)) {
-		HANDLE pFile = CreateFileW(FilePath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-		if (pFile == INVALID_HANDLE_VALUE)
-			return std::wstring();
+	wchar_t stackBuf[512];
+	DWORD readLen = GetPrivateProfileStringW(AppName.c_str(), KeyName.c_str(), L"", stackBuf, 512, FilePath.c_str());
+	if (readLen < 510)
+		return std::wstring(stackBuf, readLen);
 
-		LARGE_INTEGER fileSize{};
-		if (!GetFileSizeEx(pFile, &fileSize) || fileSize.QuadPart <= 0)
-		{
-			CloseHandle(pFile);
-			return std::wstring();
-		}
-
-		DWORD bufLen = (DWORD)fileSize.QuadPart + 2;
+	DWORD bufLen = 2048;
+	while (bufLen <= 65536)
+	{
 		std::wstring data(bufLen, L'\0');
-		DWORD readLen = GetPrivateProfileStringW(AppName.c_str(), KeyName.c_str(), L"", &data[0], bufLen, FilePath.c_str());
-		data.resize(readLen);
-
-		CloseHandle(pFile);
-		return data;
+		readLen = GetPrivateProfileStringW(AppName.c_str(), KeyName.c_str(), L"", &data[0], bufLen, FilePath.c_str());
+		if (readLen < bufLen - 2)
+		{
+			data.resize(readLen);
+			return data;
+		}
+		bufLen *= 2;
 	}
 	return std::wstring();
 }
