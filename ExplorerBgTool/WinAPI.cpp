@@ -155,14 +155,14 @@ BitmapGDI::BitmapGDI(std::wstring path)
 	std::vector<BYTE> data((size_t)len);
 	size_t readBytes = fread(data.data(), 1, (size_t)len, file);
 	fclose(file);
-	if (readBytes == 0)
+	if (readBytes != (size_t)len)
 		return;
 
 	IStream* stream = SHCreateMemStream(data.data(), (UINT)readBytes);
 	if (!stream)
 		return;
 
-	// 解码期间保持 stream 存活，解码完直接写入独立的 32 位 DIBSection，彻底脱离 IStream
+	// 回到已验证稳定的 GetHBITMAP 路线，且确保 stream 存活至解码彻底结束
 	Gdiplus::Bitmap* tmpSrc = Gdiplus::Bitmap::FromStream(stream);
 	if (tmpSrc && tmpSrc->GetLastStatus() == Gdiplus::Ok)
 	{
@@ -170,31 +170,9 @@ BitmapGDI::BitmapGDI(std::wstring path)
 		UINT h = tmpSrc->GetHeight();
 		if (w > 0 && h > 0 && w <= 16384 && h <= 16384)
 		{
-			BITMAPINFO bmi{};
-			bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-			bmi.bmiHeader.biWidth = (LONG)w;
-			bmi.bmiHeader.biHeight = -(LONG)h; // top-down，与 Gdiplus 行顺序一致
-			bmi.bmiHeader.biPlanes = 1;
-			bmi.bmiHeader.biBitCount = 32;
-			bmi.bmiHeader.biCompression = BI_RGB;
-
-			void* bits = nullptr;
-			HBITMAP hBmp = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-			if (hBmp && bits)
+			HBITMAP hBmp = nullptr;
+			if (tmpSrc->GetHBITMAP(Gdiplus::Color(0, 0, 0, 0), &hBmp) == Gdiplus::Ok && hBmp)
 			{
-				memset(bits, 0, (size_t)w * (size_t)h * 4);
-				{
-					Gdiplus::Bitmap dst((INT)w, (INT)h, (INT)(w * 4), PixelFormat32bppPARGB, (BYTE*)bits);
-					if (dst.GetLastStatus() == Gdiplus::Ok)
-					{
-						Gdiplus::Graphics g(&dst);
-						g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
-						g.SetInterpolationMode(Gdiplus::InterpolationModeNearestNeighbor);
-						g.DrawImage(tmpSrc, 0, 0, (INT)w, (INT)h);
-						g.Flush(Gdiplus::FlushIntentionSync);
-					}
-				}
-
 				HDC hMem = CreateCompatibleDC(nullptr);
 				if (hMem)
 				{
@@ -207,10 +185,6 @@ BitmapGDI::BitmapGDI(std::wstring path)
 				{
 					DeleteObject(hBmp);
 				}
-			}
-			else if (hBmp)
-			{
-				DeleteObject(hBmp);
 			}
 		}
 	}
